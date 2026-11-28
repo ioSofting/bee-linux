@@ -255,8 +255,9 @@ export interface Inventory {
     remoteAccess?: AccessKind[];
     /**
      * Enabled instances per kind on the host of the agent (admin; web for vis-2, only with vis-2 installed),
-     * to choose from when opening a remote access. An empty list: nothing to offer. Missing: older agent,
-     * it takes the first instance. Not part of the history.
+     * to choose from when opening a remote access; for kind web the web interfaces of devices in the network the
+     * owner lists in the instance of bee, by name (since agent 0.6.0). An empty list: nothing to offer. Missing:
+     * older agent, it takes the first instance. Not part of the history.
      */
     accessTargets?: Partial<Record<AccessKind, AccessInstance[]>>;
     /**
@@ -571,7 +572,8 @@ export type InstanceAction = 'start' | 'stop' | 'restart';
 /**
  * Commands from the asset detail an agent may understand (Inventory.commands). hosts: the agent reports the other
  * hosts of the system (Inventory.hosts) and carries out commands there (JobMessage.host). controller: js-controller
- * can upgrade itself (ioBroker.bee from 0.5.0, Linux, js-controller 5 or newer).
+ * can upgrade itself (ioBroker.bee from 0.5.0, Linux, js-controller 5 or newer). backup: the fleet backup
+ * (ioBroker.bee from 0.7.0, JobMessage.backup).
  */
 export type AgentCommand =
     | 'instance'
@@ -589,7 +591,8 @@ export type AgentCommand =
     | 'agentUpdate'
     | 'diagnose'
     | 'unit'
-    | 'controller';
+    | 'controller'
+    | 'backup';
 
 /**
  * Command 'software' (since agent 0.2.7): removeAdapter removes an adapter with all its instances (not the agent,
@@ -703,6 +706,8 @@ export interface JobMessage {
      * controller: upgrade js-controller, as admin does it: js-controller starts its upgrade manager, which stops
      * ioBroker, installs the version with npm and starts ioBroker again (ioBroker.bee from 0.5.0). The agent answers
      * "running" once js-controller took the order; the outcome is the version in the next inventory of that host.
+     * backup: the fleet backup, see BackupRequest (ioBroker.bee from 0.7.0); the agent answers "running" with the
+     * progress, then "done" or "error" with ReplyMessage.backup. Not during a job or another command.
      */
     cmd:
         | 'resync'
@@ -723,7 +728,10 @@ export interface JobMessage {
         | 'agentUpdate'
         | 'diagnose'
         | 'unit'
-        | 'controller';
+        | 'controller'
+        | 'backup';
+    /** For cmd 'backup' */
+    backup?: BackupRequest;
     /** For cmd 'diagnose': the code of the deviation and what it is about */
     diagnose?: { code: string; subject?: string };
     /** For cmd 'unit' */
@@ -786,6 +794,77 @@ export interface ReplyMessage {
     text?: string;
     /** For cmd 'mcp' */
     mcp?: McpReply;
+    /** For cmd 'backup', with done and with an error about the size */
+    backup?: BackupResult;
+}
+
+/**
+ * Why the fleet backup runs: scheduled (once a day, uploaded only if the configuration changed), manual (Jetzt sichern,
+ * always uploaded), change (right before an update of the platform, always uploaded)
+ */
+export type BackupReason = 'scheduled' | 'manual' | 'change';
+
+/**
+ * The fleet backup (cmd 'backup'): the agent makes `iobroker backup`, keeps it as one of its own backups, encrypts it
+ * and puts it in parts straight into the object storage of the fleet, with the presigned addresses of this request
+ * (HTTP PUT of each part, the ETag of the answer back to the server). The server never sees the data on the way up.
+ *
+ * Encrypted file: BACKUP_MAGIC (8 bytes), IV (12 bytes), the archive encrypted with AES-256-GCM, the tag (16 bytes);
+ * additional authenticated data: magic, IV and the id of the backup, so a file cannot pass for another backup.
+ */
+export interface BackupRequest {
+    /** Id of the backup in the fleet */
+    id: string;
+    reason: BackupReason;
+    /**
+     * Only with scheduled: the configuration hash of the newest backup in the fleet. If the configuration still has
+     * it, the agent uploads nothing and answers done with BackupResult.unchanged
+     */
+    unchangedHash?: string;
+    /** Key of the asset for AES-256-GCM, base64 (32 bytes); the agent does not store it */
+    key: string;
+    /** Bytes per part; the last part is smaller */
+    partSize: number;
+    /** Presigned PUT addresses of the parts 1..n: a backup larger than n * partSize is refused (BackupResult.tooLarge) */
+    parts: string[];
+    /** The addresses are valid until then (ms) */
+    expiresAt: number;
+}
+
+export const BACKUP_MAGIC = 'BEEBAK01';
+/** Magic and IV before the encrypted archive, the tag after it */
+export const BACKUP_HEADER_BYTES = 20;
+export const BACKUP_TAG_BYTES = 16;
+
+/** What a backup holds, next to it in the fleet */
+export interface BackupManifest {
+    uuid: string;
+    hostname: string;
+    jsController: string;
+    node: string;
+    /** Adapters of the host of the agent with their versions */
+    adapters: Record<string, string>;
+    agentVersion: string;
+    /** File name of the archive on the device, e.g. "2026_11_20-02_41_00_backupiobroker.tar.gz" */
+    file: string;
+    /** Size of the archive before encryption */
+    plainSize: number;
+    /** When the archive was made (ms) */
+    ts: number;
+}
+
+export interface BackupResult {
+    /** Hash of the configuration in the archive: objects, files and config.json, without states and caches */
+    configHash: string;
+    /** As BackupRequest.unchangedHash: nothing uploaded */
+    unchanged?: boolean;
+    /** Uploaded: size and SHA-256 of the encrypted file, the ETags of the parts in their order */
+    size?: number;
+    sha256?: string;
+    etags?: string[];
+    manifest?: BackupManifest;
+    /** Not uploaded, larger than the parts allow: the size of the encrypted file */
+    tooLarge?: number;
 }
 
 /**
@@ -795,10 +874,16 @@ export interface ReplyMessage {
  * TCP (HPAIs "TCP, 0.0.0.0:0"); the agent passes them to its gateway, over UDP if the gateway has no TCP.
  * ha: the web interface of Home Assistant (agent bee-ha only). lan: a device in the network of the asset, e.g. a
  * LOGO! or an S7 (off unless the owner switches it on): every stream is one TCP connection to TunnelRequest.lan,
- * its OPEN frame names the port (portMeta in tunnel.ts).
+ * its OPEN frame names the port (portMeta in tunnel.ts). web: the web interface of a device in the network, e.g. a
+ * router, an inverter or a camera, in the browser as admin: the owner lists name and address in the instance of bee
+ * (Inventory.accessTargets.web), the server names the device (TunnelRequest.instance), the agent connects to the
+ * address of its own list and nowhere else (since agent 0.6.0).
  */
-export type AccessKind = 'admin' | 'vis' | 'console' | 'knx' | 'ha' | 'lan';
-export const ACCESS_KINDS: AccessKind[] = ['admin', 'vis', 'console', 'knx', 'ha', 'lan'];
+export type AccessKind = 'admin' | 'vis' | 'console' | 'knx' | 'ha' | 'lan' | 'web';
+export const ACCESS_KINDS: AccessKind[] = ['admin', 'vis', 'console', 'knx', 'ha', 'lan', 'web'];
+
+/** Web interfaces of devices in the network one agent offers (kind web) */
+export const MAX_WEB_DEVICES = 32;
 
 /**
  * What the owner lets the fleet reach in the network of the device (Inventory.lan). The agent checks every request
@@ -866,15 +951,20 @@ export interface KnxInfo {
 
 /** A local web interface the agent can carry a remote access to (Inventory.accessTargets) */
 export interface AccessInstance {
-    /** e.g. "admin.1", "web.0" */
+    /** e.g. "admin.1", "web.0"; kind web: the name of the device as the owner entered it, e.g. "Router" */
     instance: string;
     port: number;
-    /** HTTPS (instance setting "secure") */
+    /** HTTPS (instance setting "secure"; kind web: https:// or port 443 in the address) */
     secure: boolean;
-    /** Login required (instance setting "auth") */
+    /** Login required (instance setting "auth"); kind web: false, the device asks for its own login */
     auth: boolean;
     /** Without login every request runs as this user (instance setting "defaultUser") */
     defaultUser?: string;
+    /**
+     * Kind web: where the device is in the network of the asset, as the owner entered it (IPv4 address or host
+     * name, without port), e.g. "192.168.0.1". The portal shows it, and sends it to the device as Host header.
+     */
+    address?: string;
 }
 
 /** WebSocket path of the tunnel endpoint on the server */
@@ -896,7 +986,10 @@ export interface TunnelRequest {
     /** Who opens the access and why; shown on the device */
     by: string;
     purpose: string;
-    /** Instance to connect to, one of Inventory.accessTargets of this kind; missing: the first one */
+    /**
+     * Instance to connect to, one of Inventory.accessTargets of this kind; missing: the first one. Kind web: the
+     * name of the device, required (the agent looks up its address in its own list)
+     */
     instance?: string;
     /** Kind lan: the device in the network (the agent checks it against Inventory.lan) */
     lan?: LanTarget;
