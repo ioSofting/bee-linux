@@ -118,7 +118,17 @@ test('package names: nothing that looks like an option', () => {
 });
 
 test('helper: abilities, docker and pm2', () => {
-    assert.deepEqual(parseAbilities('apt=1\nreboot=0\npm2=1\ndocker=0\nlogs=1\nupdate=1\n'), { apt: true, reboot: false, pm2: true, docker: false, logs: true, update: true, services: false });
+    assert.deepEqual(parseAbilities('apt=1\nreboot=0\npm2=1\ndocker=0\nlogs=1\nupdate=1\n'), {
+        apt: true,
+        reboot: false,
+        pm2: true,
+        docker: false,
+        logs: true,
+        update: true,
+        services: false,
+        files: false,
+    });
+    assert.equal(parseAbilities('apt=0\nfiles=1\n').files, true);
     assert.deepEqual(
         parseDocker(
             'web\tnginx:1.27\trunning\tUp 3 hours (healthy)\nold\tbusybox\texited\tExited (137) 2 days ago\ndb\tpostgres:16\trunning\tUp 5 seconds (health: starting)\n',
@@ -204,7 +214,7 @@ test('inventory: platform linux, commands by what sudo allows', () => {
         model: 'QEMU Standard PC',
         memTotal: 4e9,
         swapTotal: 1e9,
-        abilities: { apt: true, reboot: false, pm2: false, docker: false, logs: false, update: false, services: false },
+        abilities: { apt: true, reboot: false, pm2: false, docker: false, logs: false, update: false, services: false, files: false },
         osUpdates: { packages: [], checkedAt: 1, rebootRequired: false },
         linux: {
             mounts: [{ path: '/', device: '/dev/sda1', fstype: 'ext4', size: 8e10, usedPct: 50, inodesPct: 8 }],
@@ -227,9 +237,15 @@ test('inventory: platform linux, commands by what sudo allows', () => {
     assert.equal(inv.system.diskTotal, 8e10);
     assert.equal(inv.system.os, 'Debian GNU/Linux 12 (bookworm)');
     assert.equal(inv.linux?.distro, 'Debian GNU/Linux 12 (bookworm)');
-    const withConsole = buildInventory({ uuid: 'u', config: { comment: '' }, console: true, ai: true, c: { ...c, abilities: { ...c.abilities, reboot: true, update: true, services: true } } });
+    const withConsole = buildInventory({
+        uuid: 'u',
+        config: { comment: '' },
+        console: true,
+        ai: true,
+        c: { ...c, abilities: { ...c.abilities, reboot: true, update: true, services: true, files: true } },
+    });
     assert.deepEqual(withConsole.remoteAccess, ['console']);
-    assert.deepEqual(withConsole.commands, ['checks', 'mcp', 'diagnose', 'osUpgrade', 'reboot', 'agentUpdate', 'unit']);
+    assert.deepEqual(withConsole.commands, ['checks', 'mcp', 'diagnose', 'osUpgrade', 'reboot', 'agentUpdate', 'unit', 'files']);
     assert.equal(withConsole.ai?.setState, false);
     assert.equal(withConsole.ai?.objectChange, false);
 });
@@ -288,6 +304,12 @@ test('npx bee-linux: options, arguments for install.sh, the token never on the c
     assert.ok(!args.includes('T'), 'the token goes by the environment');
     assert.deepEqual(installArgs({}), [], 'an update keeps the settings');
     assert.deepEqual(installArgs({ comment: '', update: false, logs: true }), ['--comment', '', '--logs', '--no-update']);
+    const files = parseOptions(['--files', ' /etc/hosts, /etc/nginx/ ,', '--yes']).answers;
+    assert.deepEqual(files.files, ['/etc/hosts', '/etc/nginx/']);
+    assert.deepEqual(installArgs(files), ['--files', '/etc/hosts,/etc/nginx/']);
+    assert.deepEqual(installArgs(parseOptions(['--no-files']).answers), ['--no-files']);
+    assert.deepEqual(installArgs(parseOptions(['--files', '']).answers), ['--no-files']);
+    assert.throws(() => parseOptions(['--files', 'etc/hosts']), /Kein absoluter Pfad/);
     assert.throws(() => parseOptions(['--shell']), /Unbekannte Option/);
     assert.throws(() => parseOptions(['--url']), /braucht einen Wert/);
     assert.equal(parseOptions(['--purge']).purge, true);

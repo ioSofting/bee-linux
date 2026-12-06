@@ -21,6 +21,10 @@
 #   --reboot / --no-reboot          allow a restart from the portal (default on)
 #   --docker / --no-docker          report the containers of Docker (default on if Docker is installed)
 #   --pm2-user USER                 report the processes of pm2 of this user ("" : off)
+#   --files PATH[,PATH...]          files and folders people with the permission may edit in the portal, as root
+#                                   (/etc/bee-linux/files.conf; default none). Only what is needed: whoever may edit a
+#                                   folder like /etc or /etc/systemd/system can do anything as root
+#   --no-files                      no files (empties files.conf)
 #   --source DIR       the folder with dist/bee-linux.cjs and bee-root (default: next to this script)
 #
 # What it sets up: the system user bee (groups systemd-journal and adm, to read the journal and the logs), the
@@ -55,6 +59,8 @@ REBOOT=
 DOCKER=
 PM2_USER=
 PM2_SET=0
+FILES=
+FILES_SET=0
 SOURCE=
 UNINSTALL=0
 PURGE=0
@@ -81,10 +87,12 @@ while [ $# -gt 0 ]; do
         --docker) DOCKER=1; shift ;;
         --no-docker) DOCKER=0; shift ;;
         --pm2-user) PM2_USER=${2:-}; PM2_SET=1; shift 2 ;;
+        --files) FILES=${2:-}; FILES_SET=1; shift 2 ;;
+        --no-files) FILES=; FILES_SET=1; shift ;;
         --source) SOURCE=${2:-}; shift 2 ;;
         --uninstall) UNINSTALL=1; shift ;;
         --purge) PURGE=1; shift ;;
-        -h | --help) sed -n '2,28p' "$0"; exit 0 ;;
+        -h | --help) sed -n '2,32p' "$0"; exit 0 ;;
         *) die "unknown option $1 (--help)" ;;
     esac
 done
@@ -100,6 +108,7 @@ if [ "$UNINSTALL" = 1 ]; then
         rm -rf "$ETC" "$DATA" /var/log/bee-linux
         userdel "$USER_NAME" 2>/dev/null || true
         say "removed, with settings, enrollment and user $USER_NAME"
+        [ ! -d /var/backups/bee-linux ] || say "the copies of files edited in the portal stay in /var/backups/bee-linux"
     else
         say "removed; settings in $ETC and the enrollment in $DATA are kept (--purge removes them)"
     fi
@@ -232,6 +241,32 @@ if [ "$PM2_SET" = 1 ]; then
     fi
     set_conf PM2_USER "$PM2_USER"
 fi
+
+# ------------------------------------------------------------------ files the portal may edit (read by bee-root)
+FILES_CONF=$ETC/files.conf
+if [ "$FILES_SET" = 1 ] || [ ! -f "$FILES_CONF" ]; then
+    {
+        cat <<'EOF'
+# Files and folders that people with the permission may edit in the portal, as root, through /opt/bee-linux/bee-root:
+# one absolute path per line; a folder allows the files in it and below it, and new files there. Never editable:
+# passwords, sudo, keys of the server, bee-linux itself. Only what is needed: whoever may edit a folder like /etc or
+# /etc/systemd/system can do anything as root. No path: off.
+EOF
+        if [ "$FILES_SET" = 1 ]; then
+            IFS=',' read -r -a paths <<<"$FILES"
+            for p in "${paths[@]}"; do
+                p=${p#"${p%%[![:space:]]*}"}
+                p=${p%"${p##*[![:space:]]}"}
+                [ -n "$p" ] || continue
+                [[ "$p" == /* ]] && ! [[ "$p" =~ [[:cntrl:]] ]] || die "--files: not an absolute path: $p"
+                printf '%s\n' "$p"
+            done
+        fi
+    } >"$TMP/files.conf"
+    install -o root -g root -m 0644 "$TMP/files.conf" "$FILES_CONF"
+fi
+chown root:root "$FILES_CONF"
+chmod 0644 "$FILES_CONF"
 
 # ------------------------------------------------------------------ sudo: only the helper
 if command -v visudo >/dev/null; then

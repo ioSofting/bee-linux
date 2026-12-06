@@ -26,6 +26,7 @@ import { invalidCheck, runChecks, UNIT_NAME } from './checks.js';
 import type { Config, Log } from './config.js';
 import { consoleUser, findScript, MAX_SHELLS, startShell } from './console.js';
 import { diagnose, SUBJECT } from './diagnose.js';
+import { handleFiles } from './files.js';
 import { journalSummary, type JournalSummary } from './journal.js';
 import { PACKAGE_NAME, Root, type RootAbilities } from './root.js';
 import { failedUnits, memInfo, mounts, ntpSynced, osRelease, temperature } from './system.js';
@@ -40,7 +41,7 @@ import { TunnelClient, trustedTunnelUrl } from './tunnel-client.js';
  * (bee); what needs root goes through the helper bee-root (root.ts).
  */
 
-export const AGENT_VERSION = '0.5.2';
+export const AGENT_VERSION = '0.6.0';
 
 const MIN = 60_000;
 /** The journal of 24 hours is read this often */
@@ -137,6 +138,9 @@ export function buildInventory(input: {
     if (c.abilities.services) {
         commands.push('unit');
     }
+    if (c.abilities.files) {
+        commands.push('files');
+    }
     const root = c.linux.mounts.find(m => m.path === '/');
     return {
         platform: 'linux',
@@ -222,12 +226,18 @@ export class Agent {
     private readonly tools;
     /** AI sessions seen, for the log: id -> who */
     private readonly aiSessions = new Map<string, string>();
+    /** Writes of files, one after the other */
+    private fileWrites: Promise<unknown> = Promise.resolve();
 
+    /**
+     * @param root the helper for root (another one in the tests)
+     */
     constructor(
         private readonly config: Config,
         private readonly log: Log,
+        root?: Root,
     ) {
-        this.root = new Root(config.rootHelper);
+        this.root = root ?? new Root(config.rootHelper);
         this.tools = buildTools({ root: this.root, rootLogs: () => !!this.extras?.abilities.logs });
     }
 
@@ -465,13 +475,19 @@ export class Agent {
         return this.collecting;
     }
 
-    private reply(ref: string, state: ReplyMessage['state'], message?: string): Promise<boolean> {
+    private reply(
+        ref: string,
+        state: ReplyMessage['state'],
+        message?: string,
+        fields: Omit<Partial<ReplyMessage>, 'v' | 'ts' | 'ref' | 'state' | 'message'> = {},
+    ): Promise<boolean> {
         return this.transport?.publish('reply', {
             v: PROTOCOL_VERSION,
             ts: Date.now(),
             ref,
             state,
             ...(message ? { message } : {}),
+            ...fields,
         } satisfies ReplyMessage) ?? Promise.resolve(false);
     }
 
@@ -522,6 +538,11 @@ export class Agent {
             case 'mcp':
                 if (job.ref && job.mcp) {
                     await this.mcp(job.ref, job.mcp);
+                }
+                return;
+            case 'files':
+                if (job.ref) {
+                    await this.files(job);
                 }
                 return;
         }
@@ -670,6 +691,34 @@ export class Agent {
         const r = await this.root.unit(action, name);
         await this.collect(false);
         await this.reply(ref, r.ok ? 'done' : 'error', r.text || (r.ok ? 'erledigt' : 'fehlgeschlagen'));
+    }
+
+    /**
+     * Text files the owner allows in /etc/bee-linux/files.conf: list, read, write (files.ts; the helper checks every
+     * path). Writes one after the other.
+     */
+    private async files(job: JobMessage): Promise<void> {
+        const ref = job.ref!;
+        try {
+            if (!this.extras?.abilities.files && !(await this.root.abilities()).files) {
+                await this.reply(ref, 'error', 'Dateien bearbeiten ist auf dem Server nicht freigegeben (/etc/bee-linux/files.conf, install.sh --files)');
+                return;
+            }
+            const work = (): ReturnType<typeof handleFiles> => handleFiles(job.files, this.root, this.log, job.by);
+            let answer;
+            if (job.files?.action === 'write') {
+                const next = this.fileWrites.then(work, work);
+                this.fileWrites = next.catch(() => undefined);
+                answer = await next;
+            } else {
+                answer = await work();
+            }
+            const { state, message, ...fields } = answer;
+            await this.reply(ref, state, message, fields);
+        } catch (e) {
+            this.log.warn(`Files: ${e.message}`);
+            await this.reply(ref, 'error', e.message);
+        }
     }
 
     /** Installs the newest bee-linux through the helper; install.sh restarts this agent a moment later */

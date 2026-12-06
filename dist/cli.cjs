@@ -25,6 +25,7 @@ __export(cli_exports, {
   TOKEN_RE: () => TOKEN_RE,
   checkServer: () => checkServer,
   editLine: () => editLine,
+  filePaths: () => filePaths,
   installArgs: () => installArgs,
   main: () => main,
   normalizeUrl: () => normalizeUrl,
@@ -61,7 +62,19 @@ function installArgs(a) {
   if (a.pm2User !== void 0) {
     args.push("--pm2-user", a.pm2User);
   }
+  if (a.files !== void 0) {
+    args.push(...a.files.length ? ["--files", a.files.join(",")] : ["--no-files"]);
+  }
   return args;
+}
+function filePaths(text) {
+  const paths = text.split(",").map((p) => p.trim()).filter(Boolean);
+  for (const p of paths) {
+    if (!p.startsWith("/") || /[\x00-\x1f\x7f]/.test(p)) {
+      throw new Error(`Kein absoluter Pfad: ${p}`);
+    }
+  }
+  return paths;
 }
 function parseOptions(argv) {
   const answers = {};
@@ -99,6 +112,10 @@ function parseOptions(argv) {
       answers.comment = value();
     } else if (arg === "--pm2-user") {
       answers.pm2User = value();
+    } else if (arg === "--files") {
+      answers.files = filePaths(value());
+    } else if (arg === "--no-files") {
+      answers.files = [];
     } else if (m && bools[m[2]]) {
       answers[bools[m[2]]] = !m[1];
     } else {
@@ -297,6 +314,16 @@ async function ask(given) {
     a.apt ??= await p.yesNo("Pakete aus dem Portal aktualisieren (apt)?", true);
     a.reboot ??= await p.yesNo("Neustart des Servers aus dem Portal?", true);
     a.services ??= await p.yesNo("Fehlgeschlagene Dienste aus dem Portal neu starten?", true);
+    if (a.files === void 0) {
+      console.log("Dateien im Portal bearbeiten (als root): nur freigeben, was n\xF6tig ist. Wer einen Ordner wie /etc bearbeiten darf, kann praktisch alles (Dienste, cron).");
+    }
+    while (a.files === void 0) {
+      try {
+        a.files = filePaths(await p.ask("Dateien und Ordner daf\xFCr (absolute Pfade, mit Komma getrennt; leer: keine)"));
+      } catch (e) {
+        console.log(e.message);
+      }
+    }
     if (has("docker")) {
       a.docker ??= await p.yesNo("Container von Docker melden?", true);
     }
@@ -310,7 +337,7 @@ async function ask(given) {
     }
     a.update ??= await p.yesNo("bee-linux aus dem Portal aktualisieren (von npm)?", true);
     console.log(`
-Server ${a.url}${a.comment ? `, Kommentar \u201E${a.comment}\u201C` : ""}`);
+Server ${a.url}${a.comment ? `, Kommentar \u201E${a.comment}\u201C` : ""}${a.files?.length ? `, bearbeitbar: ${a.files.join(", ")}` : ""}`);
     return await p.yesNo("Jetzt installieren?", true) ? a : null;
   } finally {
     p.close();
@@ -336,7 +363,8 @@ var HELP = `bee-linux: der Agent von Beekeeper f\xFCr Linux-Server
   sudo npx bee-linux@latest uninstall [--purge]
 
 Optionen f\xFCr install (ohne Fragen mit --yes): --url URL, --token T, --comment TEXT, --pm2-user NAME,
-  --console, --ai, --logs, --apt, --reboot, --services, --docker, --update (jeweils auch --no-...)
+  --files PFAD[,PFAD...] (--no-files), --console, --ai, --logs, --apt, --reboot, --services, --docker, --update
+  (jeweils auch --no-...)
 `;
 async function main(argv, pkg, version) {
   const [cmd = "help", ...rest] = argv;
@@ -408,6 +436,7 @@ if (typeof require !== "undefined" && require.main === module) {
   TOKEN_RE,
   checkServer,
   editLine,
+  filePaths,
   installArgs,
   main,
   normalizeUrl,

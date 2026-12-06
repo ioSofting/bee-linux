@@ -16955,7 +16955,7 @@ var require_websocket = __commonJS({
     var net3 = require("net");
     var querystring = require("querystring");
     var tls4 = require("tls");
-    var { randomBytes, createHash } = require("crypto");
+    var { randomBytes, createHash: createHash2 } = require("crypto");
     var { Duplex: Duplex2, Readable } = require("stream");
     var { URL: URL2 } = require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -17646,7 +17646,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest = createHash("sha1").update(key + GUID).digest("base64");
+        const digest = createHash2("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -18031,7 +18031,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter2 = require("events");
     var http2 = require("http");
     var { Duplex: Duplex2 } = require("stream");
-    var { createHash } = require("crypto");
+    var { createHash: createHash2 } = require("crypto");
     var extension2 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -18341,7 +18341,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest = createHash("sha1").update(key + GUID).digest("base64");
+        const digest = createHash2("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -24140,7 +24140,7 @@ var require_build2 = __commonJS({
 });
 
 // src/agent.ts
-var import_node_crypto = require("node:crypto");
+var import_node_crypto2 = require("node:crypto");
 var import_promises5 = require("node:fs/promises");
 var import_node_os3 = __toESM(require("node:os"), 1);
 var import_node_path3 = require("node:path");
@@ -24173,6 +24173,36 @@ function parseOsPackage(line) {
   };
 }
 var MAX_LOG_UPLOAD_BYTES = 50 * 1024 * 1024;
+var MAX_CONFIG_SIZE = 512 * 1024;
+function applyTextEdit(text, edit) {
+  const fits = Number.isInteger(edit.at) && Number.isInteger(edit.remove) && edit.at >= 0 && edit.remove >= 0 && edit.at + edit.remove <= text.length;
+  if (!fits) {
+    throw new Error("Die \xC4nderung passt nicht zum Inhalt");
+  }
+  return text.slice(0, edit.at) + edit.insert + text.slice(edit.at + edit.remove);
+}
+var SAMPLE_INTERVALS = [0, 60, 300, 900, 1800, 3600, 4 * 3600];
+var SEND_INTERVALS = [60, 300, 900, 1800, 3600, 2 * 3600, 4 * 3600, 6 * 3600, 12 * 3600, 24 * 3600];
+var TELEMETRY_PRESETS = {
+  normal: {
+    sample: { system: 300, disk: 900, temperature: 300, position: 300, signal: 300, own: 300 },
+    send: 300,
+    minDistance: 0,
+    keepalive: 300
+  },
+  mobile: {
+    sample: { system: 300, disk: 3600, temperature: 900, position: 300, signal: 900, own: 900 },
+    send: 3600,
+    minDistance: 50,
+    keepalive: 300
+  },
+  radio: {
+    sample: { system: 900, disk: 3600, temperature: 900, position: 900, signal: 900, own: 900 },
+    send: 4 * 3600,
+    minDistance: 100,
+    keepalive: 1800
+  }
+};
 
 // src/lib/tunnel.ts
 var import_node_stream = require("node:stream");
@@ -24413,9 +24443,22 @@ var import_promises = require("node:fs/promises");
 
 // src/run.ts
 var import_node_child_process = require("node:child_process");
+function outcome(err) {
+  if (!err) {
+    return { code: 0 };
+  }
+  const e = err;
+  return typeof e.code === "number" ? { code: e.code } : { code: null, error: e.killed ? "timeout" : String(e.code ?? e.message) };
+}
+function feed(child, input) {
+  if (input !== void 0 && child.stdin) {
+    child.stdin.on("error", () => void 0);
+    child.stdin.end(input);
+  }
+}
 function run(file2, args, opts = {}) {
   return new Promise((resolve) => {
-    (0, import_node_child_process.execFile)(
+    const child = (0, import_node_child_process.execFile)(
       file2,
       args,
       {
@@ -24424,20 +24467,25 @@ function run(file2, args, opts = {}) {
         env: opts.env ?? { ...process.env, LANG: "C.UTF-8", LC_ALL: "C.UTF-8" },
         encoding: "utf8"
       },
-      (err, stdout, stderr) => {
-        if (!err) {
-          resolve({ code: 0, stdout, stderr });
-          return;
-        }
-        const e = err;
-        resolve({
-          code: typeof e.code === "number" ? e.code : null,
-          stdout: stdout ?? "",
-          stderr: stderr ?? "",
-          ...typeof e.code === "number" ? {} : { error: e.killed ? "timeout" : String(e.code ?? e.message) }
-        });
-      }
+      (err, stdout, stderr) => resolve({ ...outcome(err), stdout: stdout ?? "", stderr: stderr ?? "" })
     );
+    feed(child, opts.input);
+  });
+}
+function runRaw(file2, args, opts = {}) {
+  return new Promise((resolve) => {
+    const child = (0, import_node_child_process.execFile)(
+      file2,
+      args,
+      {
+        timeout: opts.timeout ?? 3e4,
+        maxBuffer: opts.maxBuffer ?? 16 * 1024 * 1024,
+        env: opts.env ?? { ...process.env, LANG: "C.UTF-8", LC_ALL: "C.UTF-8" },
+        encoding: "buffer"
+      },
+      (err, stdout, stderr) => resolve({ ...outcome(err), stdout: stdout ?? Buffer.alloc(0), stderr: stderr ? stderr.toString("utf8") : "" })
+    );
+    feed(child, opts.input);
   });
 }
 
@@ -25703,13 +25751,191 @@ ${text.slice(-DIAGNOSE_MAX)}`;
   return { text };
 }
 
+// src/files.ts
+var import_node_crypto = require("node:crypto");
+var FILE_CHANGED = "Die Datei hat sich auf dem Server inzwischen ge\xE4ndert: neu holen";
+var TOO_LARGE = `Zu gro\xDF (h\xF6chstens ${MAX_CONFIG_SIZE / 1024} kB)`;
+var HASH = /^[0-9a-f]{64}$/;
+function sha256(data) {
+  return (0, import_node_crypto.createHash)("sha256").update(data).digest("hex");
+}
+function filePath(path) {
+  return typeof path === "string" && path.startsWith("/") && path.length <= 4096 && !/[\x00-\x1f\x7f]/.test(path) ? path : null;
+}
+function sizeText(bytes2) {
+  return bytes2 < 1024 ? `${bytes2} Bytes` : `${(bytes2 / 1024).toFixed(1).replace(".", ",")} kB`;
+}
+function decodeText(data) {
+  if (data.includes(0)) {
+    return null;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+  } catch {
+    return null;
+  }
+}
+function validEdit(edit) {
+  const e = edit;
+  return !!e && typeof e === "object" && typeof e.base === "string" && (e.base === "" || HASH.test(e.base)) && typeof e.hash === "string" && HASH.test(e.hash) && Number.isInteger(e.at) && Number.isInteger(e.remove) && typeof e.insert === "string" ? e : null;
+}
+async function readText(access2, path, st) {
+  if (st.size > MAX_CONFIG_SIZE) {
+    return { error: TOO_LARGE };
+  }
+  const r = await access2.fileRead(path);
+  if ("error" in r) {
+    return r;
+  }
+  if (r.data.length > MAX_CONFIG_SIZE) {
+    return { error: TOO_LARGE };
+  }
+  const text = decodeText(r.data);
+  return text === null ? { error: "nur Textdateien" } : { text, hash: sha256(r.data) };
+}
+var fail = (message) => ({ state: "error", message });
+async function handleFiles(req, access2, log2, by = "?") {
+  switch (req?.action) {
+    case "list": {
+      const r = await access2.fileList();
+      if ("error" in r) {
+        return fail(r.error);
+      }
+      log2.debug(`Editable files for ${by}: ${r.files.length}${r.truncated ? "+" : ""}`);
+      return { state: "done", editable: r };
+    }
+    case "read": {
+      const path = filePath(req.path);
+      if (!path) {
+        return fail("Kein g\xFCltiger absoluter Pfad");
+      }
+      const st = await access2.fileStat(path);
+      if ("error" in st) {
+        return fail(st.error);
+      }
+      if (!st.exists) {
+        return fail("Die Datei gibt es nicht");
+      }
+      const r = await readText(access2, path, st);
+      if ("error" in r) {
+        return fail(r.error);
+      }
+      log2.info(`File ${st.path} read for ${by}`);
+      return { state: "done", content: r.text, hash: r.hash, mtime: st.mtime };
+    }
+    case "write": {
+      const path = filePath(req.path);
+      const edit = validEdit(req.edit);
+      if (!path || !edit) {
+        return fail("Ung\xFCltige Anfrage");
+      }
+      const st = await access2.fileStat(path);
+      if ("error" in st) {
+        return fail(st.error);
+      }
+      let current = "";
+      let base = "";
+      if (st.exists) {
+        const r = await readText(access2, path, st);
+        if ("error" in r) {
+          return fail(r.error);
+        }
+        current = r.text;
+        base = r.hash;
+      }
+      if (edit.base !== base) {
+        return fail(FILE_CHANGED);
+      }
+      let result;
+      try {
+        result = applyTextEdit(current, edit);
+      } catch (e) {
+        return fail(e.message);
+      }
+      const data = Buffer.from(result, "utf8");
+      const hash = sha256(data);
+      if (hash !== edit.hash) {
+        return fail("Das Ergebnis der \xC4nderung passt nicht zu dem im Portal: neu holen");
+      }
+      if (data.length > MAX_CONFIG_SIZE) {
+        return fail(TOO_LARGE);
+      }
+      if (data.includes(0)) {
+        return fail("nur Textdateien");
+      }
+      if (st.exists && result === current) {
+        return { state: "done", hash, mtime: st.mtime, message: `${st.path} unver\xE4ndert` };
+      }
+      const w = await access2.fileWrite(path, base || "new", data);
+      if ("error" in w) {
+        return fail(w.error);
+      }
+      log2.info(`File ${w.path} ${st.exists ? "written" : "created"} for ${by}: ${data.length} bytes, sha256 ${hash.slice(0, 12)}`);
+      return { state: "done", hash, mtime: w.mtime, message: `${w.path} ${st.exists ? "geschrieben" : "angelegt"} (${sizeText(data.length)})` };
+    }
+  }
+  return fail("Ung\xFCltige Anfrage");
+}
+
 // src/root.ts
 var import_node_child_process3 = require("node:child_process");
-var NONE = { apt: false, reboot: false, pm2: false, docker: false, logs: false, update: false, services: false };
+var NONE = { apt: false, reboot: false, pm2: false, docker: false, logs: false, update: false, services: false, files: false };
 var PACKAGE_NAME = /^[a-z0-9][a-z0-9+.-]*(:[a-z0-9]+)?$/;
 function parseAbilities(text) {
   const on = (key) => new RegExp(`^${key}=1$`, "m").test(text);
-  return { apt: on("apt"), reboot: on("reboot"), pm2: on("pm2"), docker: on("docker"), logs: on("logs"), update: on("update"), services: on("services") };
+  return {
+    apt: on("apt"),
+    reboot: on("reboot"),
+    pm2: on("pm2"),
+    docker: on("docker"),
+    logs: on("logs"),
+    update: on("update"),
+    services: on("services"),
+    files: on("files")
+  };
+}
+function parseFileList(text) {
+  const roots = [];
+  const files = [];
+  let truncated = false;
+  for (const line of text.split("\n")) {
+    const [kind, path, size, mtime] = line.split("	");
+    if (kind === "root" && path?.startsWith("/")) {
+      roots.push(path);
+    } else if (kind === "file" && path?.startsWith("/") && /^\d+$/.test(size ?? "") && /^\d+$/.test(mtime ?? "")) {
+      files.push({ path, size: Number(size), mtime: Number(mtime) * 1e3 });
+    } else if (kind === "truncated") {
+      truncated = true;
+    }
+  }
+  files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  return { roots, files, ...truncated ? { truncated } : {} };
+}
+function parseFileStat(text) {
+  const [kind, path, size, mtime] = text.trim().split("	");
+  if (!path?.startsWith("/")) {
+    return null;
+  }
+  if (kind === "new") {
+    return { path, exists: false, size: 0, mtime: 0 };
+  }
+  return kind === "file" && /^\d+$/.test(size ?? "") && /^\d+$/.test(mtime ?? "") ? { path, exists: true, size: Number(size), mtime: Number(mtime) * 1e3 } : null;
+}
+var FILE_REFUSALS = {
+  off: "Dateien bearbeiten ist auf dem Server nicht freigegeben (/etc/bee-linux/files.conf)",
+  "bad-path": "Kein g\xFCltiger absoluter Pfad",
+  denied: "Diese Datei l\xE4sst sich aus dem Portal nie bearbeiten",
+  "not-allowed": "Nicht freigegeben: der Besitzer des Servers erlaubt nur die Dateien und Ordner in /etc/bee-linux/files.conf",
+  unsafe: "Ein Ordner auf dem Weg geh\xF6rt nicht root oder andere d\xFCrfen darin schreiben: dort bearbeitet bee-linux nichts",
+  missing: "Die Datei oder ihr Ordner fehlt",
+  "not-regular": "Keine normale Datei",
+  "too-large": `Zu gro\xDF (h\xF6chstens ${MAX_CONFIG_SIZE / 1024} kB)`,
+  binary: "nur Textdateien",
+  changed: "Die Datei hat sich auf dem Server inzwischen ge\xE4ndert: neu holen"
+};
+function fileError(r) {
+  const code = /^bee-root: ([a-z-]+): /m.exec(r.stderr)?.[1];
+  return code && FILE_REFUSALS[code] || (r.stderr || r.error || `Ende mit ${r.code}`).trim().slice(-300);
 }
 function parseDocker(text) {
   const list = [];
@@ -25810,6 +26036,41 @@ var Root = class {
   async unit(action, name) {
     const r = await this.call(["unit", action, name], 2e5);
     return { ok: r.code === 0, text: (r.stdout + r.stderr || r.error || `Ende mit ${r.code}`).trim().slice(-4e3) };
+  }
+  file(args, input) {
+    return runRaw("sudo", ["-n", this.helper, ...args], { timeout: 9e4, ...input ? { input } : {} });
+  }
+  /** The paths of files.conf and the files in them */
+  async fileList() {
+    const r = await this.file(["file-list"]);
+    return r.code === 0 ? parseFileList(r.stdout.toString("utf8")) : { error: fileError(r) };
+  }
+  /** An allowed file, or (exists false) one that may be created there */
+  async fileStat(path) {
+    const r = await this.file(["file-stat", path]);
+    if (r.code !== 0) {
+      return { error: fileError(r) };
+    }
+    return parseFileStat(r.stdout.toString("utf8")) ?? { error: "Unerwartete Antwort von bee-root" };
+  }
+  /** The content of an allowed text file, as bytes */
+  async fileRead(path) {
+    const r = await this.file(["file-read", path]);
+    return r.code === 0 ? { data: r.stdout } : { error: fileError(r) };
+  }
+  /**
+   * Replaces an allowed file (atomic, owner and mode kept, a copy of the old content kept by the helper)
+   *
+   * @param base sha256 of the content it replaces, or "new"
+   * @returns the file as it is now
+   */
+  async fileWrite(path, base, data) {
+    const r = await this.file(["file-write", path, base], data);
+    if (r.code !== 0) {
+      return { error: fileError(r) };
+    }
+    const st = parseFileStat(r.stdout.toString("utf8"));
+    return st?.exists ? st : { error: "Unerwartete Antwort von bee-root" };
   }
   /** Restarts the server; the agent gets SIGTERM from systemd shortly after */
   async reboot() {
@@ -26152,7 +26413,7 @@ var TunnelClient = class {
 };
 
 // src/agent.ts
-var AGENT_VERSION = "0.5.2";
+var AGENT_VERSION = "0.6.0";
 var MIN = 6e4;
 var JOURNAL_EVERY = 10 * MIN;
 var APT_LIST_EVERY = 30 * MIN;
@@ -26215,6 +26476,9 @@ function buildInventory(input) {
   if (c.abilities.services) {
     commands.push("unit");
   }
+  if (c.abilities.files) {
+    commands.push("files");
+  }
   const root = c.linux.mounts.find((m) => m.path === "/");
   return {
     platform: "linux",
@@ -26257,10 +26521,13 @@ async function machineModel() {
 var ENROLL_MIN = 3e4;
 var ENROLL_MAX = 36e5;
 var Agent = class {
-  constructor(config2, log2) {
+  /**
+   * @param root the helper for root (another one in the tests)
+   */
+  constructor(config2, log2, root) {
     this.config = config2;
     this.log = log2;
-    this.root = new Root(config2.rootHelper);
+    this.root = root ?? new Root(config2.rootHelper);
     this.tools = buildTools({ root: this.root, rootLogs: () => !!this.extras?.abilities.logs });
   }
   config;
@@ -26296,6 +26563,8 @@ var Agent = class {
   tools;
   /** AI sessions seen, for the log: id -> who */
   aiSessions = /* @__PURE__ */ new Map();
+  /** Writes of files, one after the other */
+  fileWrites = Promise.resolve();
   get connected() {
     return !!this.transport?.connected;
   }
@@ -26331,7 +26600,7 @@ var Agent = class {
     if (known) {
       return known;
     }
-    const uuid = (0, import_node_crypto.randomUUID)();
+    const uuid = (0, import_node_crypto2.randomUUID)();
     await (0, import_promises5.writeFile)(file2, `${uuid}
 `, { mode: 384 });
     return uuid;
@@ -26516,13 +26785,14 @@ var Agent = class {
     })();
     return this.collecting;
   }
-  reply(ref, state, message) {
+  reply(ref, state, message, fields = {}) {
     return this.transport?.publish("reply", {
       v: PROTOCOL_VERSION,
       ts: Date.now(),
       ref,
       state,
-      ...message ? { message } : {}
+      ...message ? { message } : {},
+      ...fields
     }) ?? Promise.resolve(false);
   }
   async onJob(job) {
@@ -26572,6 +26842,11 @@ var Agent = class {
       case "mcp":
         if (job.ref && job.mcp) {
           await this.mcp(job.ref, job.mcp);
+        }
+        return;
+      case "files":
+        if (job.ref) {
+          await this.files(job);
         }
         return;
     }
@@ -26714,6 +26989,33 @@ ${tail2}`);
     const r = await this.root.unit(action, name);
     await this.collect(false);
     await this.reply(ref, r.ok ? "done" : "error", r.text || (r.ok ? "erledigt" : "fehlgeschlagen"));
+  }
+  /**
+   * Text files the owner allows in /etc/bee-linux/files.conf: list, read, write (files.ts; the helper checks every
+   * path). Writes one after the other.
+   */
+  async files(job) {
+    const ref = job.ref;
+    try {
+      if (!this.extras?.abilities.files && !(await this.root.abilities()).files) {
+        await this.reply(ref, "error", "Dateien bearbeiten ist auf dem Server nicht freigegeben (/etc/bee-linux/files.conf, install.sh --files)");
+        return;
+      }
+      const work = () => handleFiles(job.files, this.root, this.log, job.by);
+      let answer;
+      if (job.files?.action === "write") {
+        const next = this.fileWrites.then(work, work);
+        this.fileWrites = next.catch(() => void 0);
+        answer = await next;
+      } else {
+        answer = await work();
+      }
+      const { state, message, ...fields } = answer;
+      await this.reply(ref, state, message, fields);
+    } catch (e) {
+      this.log.warn(`Files: ${e.message}`);
+      await this.reply(ref, "error", e.message);
+    }
   }
   /** Installs the newest bee-linux through the helper; install.sh restarts this agent a moment later */
   async agentUpdate(job) {

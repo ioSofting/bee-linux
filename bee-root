@@ -18,7 +18,17 @@
 #   bee-root self-update             installs the newest bee-linux from npm (UPDATE=1): downloads the package, checks it
 #                                    against the checksum of the registry, then runs its install.sh in a unit of its own
 #                                    (that restarts bee-linux)
-# The LOGS actions are for the tools of the AI access: they only read.
+#   bee-root file-list               the paths of files.conf ("root<TAB>path"), then the files in them
+#                                    ("file<TAB>path<TAB>size<TAB>mtime in s"), at most 500 (then a line "truncated")
+#   bee-root file-stat PATH          "file<TAB>path<TAB>size<TAB>mtime" of an allowed file, or "new<TAB>path" if it does
+#                                    not exist and may be created there
+#   bee-root file-read PATH          the content of an allowed text file
+#   bee-root file-write PATH BASE    replaces an allowed text file with stdin; BASE: sha256 of the content it replaces,
+#                                    or "new" for a new file in an allowed folder. Keeps owner and mode, keeps a copy of
+#                                    the old content, writes a line to files.log; prints "file<TAB>..." of the new file
+# The LOGS actions are for the tools of the AI access: they only read. The file actions take only paths that
+# /etc/bee-linux/files.conf allows (FILES); a refusal is "bee-root: CODE: text" on stderr, CODE one of off, bad-path,
+# denied, not-allowed, unsafe, missing, not-regular, too-large, binary, changed.
 set -euo pipefail
 umask 022
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -26,6 +36,22 @@ export LC_ALL=C.UTF-8 LANG=C.UTF-8
 
 CONF=/etc/bee-linux/root.conf
 LOG_DIR=/var/log/bee-linux
+# what the owner allows to edit from the portal: one absolute path per line, a file or a folder
+FILES_CONF=/etc/bee-linux/files.conf
+# copies of the old content before each write, only for root
+FILES_BACKUP=/var/backups/bee-linux/files
+# owner of the settings, of the folders of an editable file and of a new file (the test sets its own user)
+ROOT_UID=0
+ROOT_GID=0
+# the folders of an editable file are checked from its own up to this one (the test sets its folder)
+SAFE_TOP=/
+# largest file to read or write, bytes (MAX_CONFIG_SIZE of the protocol)
+FILE_MAX=524288
+# file-list: at most this many files, from folders at most this deep below a folder of files.conf
+LIST_MAX=500
+LIST_DEPTH=4
+# copies kept per file
+BACKUPS_KEPT=10
 APT=0
 REBOOT=0
 DOCKER=0
@@ -39,8 +65,13 @@ die() {
     exit 2
 }
 
+# A file of root that nobody else may change
+root_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u -- "$1")" = "$ROOT_UID" ] && [ -z "$(find "$1" -maxdepth 0 -perm /022)" ]
+}
+
 # Only a file of root that nobody else may change; only KEY=value lines, nothing of it is run
-if [ -f "$CONF" ] && [ "$(stat -c %u "$CONF")" = 0 ] && [ -z "$(find "$CONF" -perm /022)" ]; then
+if root_file "$CONF"; then
     while IFS='=' read -r key value; do
         case "$key" in
             APT) APT=$value ;;
@@ -73,6 +104,127 @@ check_lines() { [[ "$1" =~ ^[0-9]{1,5}$ ]] || die "not a number of lines: $1"; }
 
 flag() { if "$@"; then echo 1; else echo 0; fi; }
 
+# ------------------------------------------------------------------ files the owner allows to edit (files.conf)
+
+# A refusal of a file action: a code for the agent, then the reason
+refuse() {
+    echo "bee-root: $1: $2" >&2
+    exit 2
+}
+
+# The paths of files.conf, canonical (symlinks followed): only from a file of root that nobody else may change, one
+# absolute path per line, # starts a comment. Nothing of it is run.
+FILE_ROOTS=()
+FILES_LOADED=0
+load_files() {
+    [ "$FILES_LOADED" = 0 ] || return 0
+    FILES_LOADED=1
+    root_file "$FILES_CONF" || return 0
+    local line canon r known
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        [[ "$line" == /* ]] && ! [[ "$line" =~ [[:cntrl:]] ]] || continue
+        canon=$(realpath -m -- "$line") || continue
+        known=0
+        for r in "${FILE_ROOTS[@]}"; do
+            [ "$r" != "$canon" ] || known=1
+        done
+        [ "$known" = 1 ] || FILE_ROOTS+=("$canon")
+    done <"$FILES_CONF"
+}
+can_files() { load_files; [ "${#FILE_ROOTS[@]}" -gt 0 ] && command -v realpath >/dev/null && command -v sha256sum >/dev/null; }
+
+# Never, whatever files.conf says: passwords, sudo, the keys of the server, bee-linux itself and its traces
+denied() {
+    case "$1" in
+        /etc/shadow | /etc/shadow- | /etc/gshadow | /etc/gshadow- | /etc/security/opasswd) return 0 ;;
+        /etc/sudoers | /etc/sudoers.d | /etc/sudoers.d/*) return 0 ;;
+        /etc/ssh/ssh_host_*_key | /etc/ssl/private | /etc/ssl/private/*) return 0 ;;
+        /etc/bee-linux | /etc/bee-linux/* | /var/lib/bee-linux | /var/lib/bee-linux/* | /opt/bee-linux | /opt/bee-linux/*) return 0 ;;
+        /var/log/bee-linux | /var/log/bee-linux/* | /var/backups/bee-linux | /var/backups/bee-linux/*) return 0 ;;
+        /proc | /proc/* | /sys | /sys/* | /dev | /dev/*) return 0 ;;
+    esac
+    return 1
+}
+
+# How files.conf allows a canonical path: "folder" (below one of its folders) or "file" (one of its files); fails if not
+allowed_by() {
+    local r file=0
+    for r in "${FILE_ROOTS[@]}"; do
+        if [ -d "$r" ]; then
+            if [ "$r" = / ] || [[ "$1" == "$r"/* ]]; then
+                echo folder
+                return 0
+            fi
+        elif [ "$1" = "$r" ]; then
+            file=1
+        fi
+    done
+    [ "$file" = 1 ] && echo file
+}
+
+# The folders from this one up to / (SAFE_TOP) belong to root and only root may write them: nobody else can swap a
+# part of the path for a link while the helper works
+safe_dirs() {
+    local d=$1 dirs=() n=0 uid mode type
+    while :; do
+        dirs+=("$d")
+        if [ "$d" = / ] || [ "$d" = "$SAFE_TOP" ]; then
+            break
+        fi
+        d=${d%/*}
+        d=${d:-/}
+    done
+    while read -r uid mode type; do
+        [ "$uid" = "$ROOT_UID" ] && [ "$type" = directory ] && ! ((8#$mode & 8#022)) || return 1
+        n=$((n + 1))
+    done < <(stat -c '%u %a %F' -- "${dirs[@]}" 2>/dev/null || true)
+    [ "$n" = "${#dirs[@]}" ]
+}
+
+# Checks the argument PATH of a file action; sets TARGET (canonical: a symlink is followed, its target counts),
+# PARENT (its folder) and KIND (folder: below a folder of files.conf, file: a file of it)
+check_target() {
+    local p=$1
+    [[ "$p" == /* ]] && ! [[ "$p" =~ [[:cntrl:]] ]] && [ "${#p}" -le 4096 ] || refuse bad-path "not an absolute path"
+    TARGET=$(realpath -m -- "$p") || refuse bad-path "no path"
+    [[ "$TARGET" == /* ]] && ! [[ "$TARGET" =~ [[:cntrl:]] ]] || refuse bad-path "no path"
+    ! denied "$TARGET" || refuse denied "$TARGET is never editable"
+    KIND=$(allowed_by "$TARGET") || refuse not-allowed "$TARGET is not in $FILES_CONF"
+    PARENT=${TARGET%/*}
+    PARENT=${PARENT:-/}
+    [ -d "$PARENT" ] || refuse missing "no folder $PARENT"
+    safe_dirs "$PARENT" || refuse unsafe "a folder of $TARGET belongs to another user or others may write it"
+}
+
+# TARGET is a file now (not a folder, device or link)
+check_regular() {
+    [ -e "$TARGET" ] || [ -L "$TARGET" ] || refuse missing "no file $TARGET"
+    [ -f "$TARGET" ] && [ ! -L "$TARGET" ] || refuse not-regular "$TARGET is no regular file"
+}
+
+# Text of at most FILE_MAX bytes: no NUL byte
+check_text() {
+    local size
+    size=$(stat -c %s -- "$1")
+    [ "$size" -le "$FILE_MAX" ] || refuse too-large "more than $FILE_MAX bytes"
+    [ "$(tr -d '\000' <"$1" | wc -c)" -eq "$size" ] || refuse binary "no text file"
+}
+
+sha256_of() {
+    local sum _
+    read -r sum _ < <(sha256sum <"$1")
+    printf '%s' "$sum"
+}
+
+# "file<TAB>path<TAB>size<TAB>mtime (s)"
+file_line() {
+    local size mtime
+    read -r size mtime < <(stat -c '%s %Y' -- "$1")
+    printf 'file\t%s\t%s\t%s\n' "$1" "$size" "$mtime"
+}
+
 action=${1:-}
 [ $# -gt 0 ] && shift
 
@@ -85,6 +237,7 @@ case "$action" in
         echo "logs=$(flag can_logs)"
         echo "update=$(flag can_update)"
         echo "services=$(flag can_services)"
+        echo "files=$(flag can_files)"
         ;;
 
     apt-update)
@@ -253,6 +406,113 @@ case "$action" in
             --property=StandardOutput="file:$LOG_DIR/update.log" --property=StandardError=inherit \
             /bin/bash -c 'bash "$1/package/install.sh" --source "$1/package"; s=$?; rm -rf "$1"; exit $s' bee-linux-update "$dir"
         echo "$version"
+        ;;
+
+    file-list)
+        can_files || refuse off "no paths in $FILES_CONF"
+        [ $# -eq 0 ] || die "file-list takes no arguments"
+        for r in "${FILE_ROOTS[@]}"; do
+            denied "$r" || printf 'root\t%s\n' "$r"
+        done
+        declare -A seen=()
+        count=0
+        for r in "${FILE_ROOTS[@]}"; do
+            ! denied "$r" || continue
+            if [ -d "$r" ]; then
+                safe_dirs "$r" || continue
+                # shallow files first; not into other filesystems, nor into folders another user may change
+                while IFS=$'\t' read -r -d '' _ size mtime f; do
+                    ! [[ "$f" =~ [[:cntrl:]] ]] && ! denied "$f" && [ -z "${seen[$f]:-}" ] || continue
+                    if [ "$count" -ge "$LIST_MAX" ]; then
+                        echo truncated
+                        exit 0
+                    fi
+                    seen[$f]=1
+                    count=$((count + 1))
+                    printf 'file\t%s\t%s\t%s\n' "$f" "$size" "${mtime%%.*}"
+                done < <(timeout 60 find "$r" -xdev -maxdepth "$LIST_DEPTH" \
+                    \( -type d \( ! -uid "$ROOT_UID" -o -perm /022 \) -prune \) -o \( -type f -printf '%d\t%s\t%T@\t%p\0' \) \
+                    2>/dev/null | sort -z -t $'\t' -k1,1n -k4)
+            elif [ -f "$r" ] && [ -z "${seen[$r]:-}" ] && safe_dirs "$(dirname -- "$r")"; then
+                if [ "$count" -ge "$LIST_MAX" ]; then
+                    echo truncated
+                    exit 0
+                fi
+                seen[$r]=1
+                count=$((count + 1))
+                file_line "$r"
+            fi
+        done
+        ;;
+
+    file-stat)
+        can_files || refuse off "no paths in $FILES_CONF"
+        [ $# -eq 1 ] || die "file-stat PATH"
+        check_target "$1"
+        if ! [ -e "$TARGET" ] && ! [ -L "$TARGET" ] && [ "$KIND" = folder ]; then
+            printf 'new\t%s\n' "$TARGET"
+            exit 0
+        fi
+        check_regular
+        file_line "$TARGET"
+        ;;
+
+    file-read)
+        can_files || refuse off "no paths in $FILES_CONF"
+        [ $# -eq 1 ] || die "file-read PATH"
+        check_target "$1"
+        check_regular
+        # what is checked is what goes out, even if the file changes meanwhile
+        tmp=$(mktemp -p /tmp bee-root.XXXXXXXX)
+        trap 'rm -f -- "$tmp"' EXIT
+        head -c "$((FILE_MAX + 1))" -- "$TARGET" >"$tmp" || refuse missing "$TARGET cannot be read"
+        check_text "$tmp"
+        cat -- "$tmp"
+        ;;
+
+    file-write)
+        can_files || refuse off "no paths in $FILES_CONF"
+        [ $# -eq 2 ] || die "file-write PATH BASE"
+        [[ "$2" =~ ^([0-9a-f]{64}|new)$ ]] || die "BASE: sha256 of the content it replaces, or new"
+        base=$2
+        check_target "$1"
+        if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
+            check_regular
+            [ "$base" != new ] || refuse changed "$TARGET exists by now"
+        else
+            [ "$base" = new ] || refuse changed "$TARGET is gone"
+            [ "$KIND" = folder ] || refuse not-allowed "new files only in a folder of $FILES_CONF"
+        fi
+        # in the same folder, so that the new content replaces the old one at once (rename); a name with a dot,
+        # which include rules (cron.d, conf.d/*.conf, sites-enabled/*) skip meanwhile
+        tmp=$(mktemp -p "$PARENT" .bee-root.XXXXXXXX)
+        trap '[ -z "$tmp" ] || rm -f -- "$tmp"' EXIT
+        head -c "$((FILE_MAX + 1))" >"$tmp"
+        check_text "$tmp"
+        size=$(stat -c %s -- "$tmp")
+        sum=$(sha256_of "$tmp")
+        if [ "$base" = new ]; then
+            chown -- "$ROOT_UID:$ROOT_GID" "$tmp"
+            chmod -- 0644 "$tmp"
+        else
+            [ "$(sha256_of "$TARGET")" = "$base" ] || refuse changed "$TARGET has another content by now"
+            chown --reference="$TARGET" -- "$tmp"
+            chmod --reference="$TARGET" -- "$tmp"
+            # a copy of the old content, the last BACKUPS_KEPT per file (names: the time, sorted)
+            backups="$FILES_BACKUP$TARGET"
+            (umask 077 && mkdir -p -- "$backups")
+            (umask 077 && cp -- "$TARGET" "$backups/$(date -u +%Y%m%dT%H%M%S.%NZ)")
+            old=("$backups"/[0-9]*Z)
+            if [ "${#old[@]}" -gt "$BACKUPS_KEPT" ]; then
+                rm -f -- "${old[@]:0:${#old[@]}-BACKUPS_KEPT}"
+            fi
+        fi
+        mv -f -T -- "$tmp" "$TARGET"
+        tmp=
+        # time, path, size, sha256 of the new content, sha256 of the old one (or new); never the content
+        { mkdir -p -m 0750 "$LOG_DIR" && printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET" "$size" "$sum" "$base" >>"$LOG_DIR/files.log"; } ||
+            echo "bee-root: written, but no line in $LOG_DIR/files.log" >&2
+        file_line "$TARGET"
         ;;
 
     *)

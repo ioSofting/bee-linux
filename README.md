@@ -3,7 +3,8 @@
 The agent of [beekeeper](https://beekeeper.one) for Linux servers (Debian, Ubuntu). It connects the server to the
 fleet management and reports what matters to operations: system, filesystems, failed services, the journal, pending
 updates, pm2 and Docker, and the result of the checks set in the portal. From the portal, people with the right
-permission can install updates, restart the server and, if the owner allows it, open a console.
+permission can install updates, restart the server and, if the owner allows it, open a console or edit the files the
+owner names.
 
 The agent opens no port. It connects outbound to the beekeeper server (MQTT over TLS with its own device
 certificate, plus a WebSocket for the console).
@@ -22,8 +23,9 @@ sudo npx bee-linux@latest install
 ```
 
 It asks for the server (default `https://beekeeper.one`), the enrollment token (hidden input), a comment and what the
-portal may do there (console, AI access, updates of packages, restart, Docker, pm2, updates of bee-linux), then runs
-`install.sh` of the package. The server then appears in the portal. Check the log with `journalctl -u bee-linux -f`.
+portal may do there (console, AI access, updates of packages, restart, Docker, pm2, files to edit, updates of
+bee-linux), then runs `install.sh` of the package. The server then appears in the portal. Check the log with
+`journalctl -u bee-linux -f`.
 
 Without questions (scripts, images): `sudo BEE_TOKEN=<token> npx bee-linux@latest install --yes [options]`. The token
 goes to `install.sh` by the environment, not on its command line.
@@ -42,6 +44,8 @@ goes to `install.sh` by the environment, not on its command line.
 | `--services` / `--no-services` | restart a failed service from the portal, or clear its failed state (default on; only failed ones) |
 | `--docker` / `--no-docker` | report the containers of Docker (default on if Docker is installed) |
 | `--pm2-user USER` | report the processes of pm2 of this user |
+| `--files PATH[,PATH...]` | files and folders people may edit in the portal, as root (`/etc/bee-linux/files.conf`; default none; see [Editing files](#editing-files)) |
+| `--no-files` | no files to edit (empties `files.conf`) |
 | `--yes` | no questions |
 
 Later: `sudo npx bee-linux@latest update` (keeps the settings; an option changes one),
@@ -76,6 +80,8 @@ GitHub release. A pre-release tag (`v0.5.0-beta.1`) goes to the dist-tag `next`,
 | `/opt/bee-linux` | `bee-linux.cjs` (the agent, one file) and `bee-root` (the helper for root), owned by root |
 | `/etc/bee-linux/bee-linux.env` | settings of the agent (`BEE_URL`, `BEE_TOKEN`, `BEE_COMMENT`, `BEE_CONSOLE`, `BEE_AI`, `BEE_CHECK`, `BEE_HEARTBEAT`, `BEE_APT_UPDATE`) |
 | `/etc/bee-linux/root.conf` | what the helper may do as root (`APT`, `REBOOT`, `DOCKER`, `PM2_USER`, `LOGS`, `UPDATE`, `SERVICES`) |
+| `/etc/bee-linux/files.conf` | the files and folders the portal may edit, one path per line, owned by root (no path: none) |
+| `/var/backups/bee-linux/files` | the old content of each file edited from the portal, the last 10 per file, only for root (made at the first write) |
 | `/var/lib/bee-linux` | device certificate, UUID and the checks from the portal; keep it, or the server enrolls anew |
 | `/etc/sudoers.d/bee-linux` | `bee` may run `/opt/bee-linux/bee-root` without a password, nothing else |
 | `bee-linux.service` | the service (systemd), as user `bee` |
@@ -94,6 +100,45 @@ GitHub release. A pre-release tag (`v0.5.0-beta.1`) goes to the dist-tag `next`,
 - The server decides nothing about targets on the device: the checks are validated on both sides (unit names,
   host:port, http(s) addresses, absolute paths), and the console address must belong to the own server.
 - The AI access has no shell and nothing that writes: only the fixed tools below, each with checked arguments.
+- Files can be edited from the portal only where the owner put them into `files.conf` (default none), never the
+  passwords, sudo, the keys of the server or bee-linux itself, and only in folders that only root may change. Whoever
+  may edit them in the portal is root for these files: see [Editing files](#editing-files).
+
+## Editing files
+
+People with the permission in the portal edit text files of the server there, without a shell, also over a slow link:
+the portal reads a file once, and only the change goes back, with the hash of what it read. If the file has another
+content on the server by now, the agent refuses the change ("Die Datei hat sich auf dem Server inzwischen geändert:
+neu holen").
+
+The owner of the server decides which files, in `/etc/bee-linux/files.conf`: one absolute path per line, `#` starts a
+comment. A file allows itself (it must exist). A folder allows the files in it and below it, and new files in its
+folders; the portal lists the files up to 3 folders deep, at most 500. No path (the default) switches it off. Set it
+with `--files /etc/nginx/sites-available,/etc/hosts` (install or update; `update` without it keeps the file),
+`--no-files` empties it, or edit it as root. Like `root.conf`, the helper reads it only if it belongs to root and
+nobody else may write it; the portal can never change it.
+
+What the helper checks for every path, as root (`bee-root file-list`, `file-stat`, `file-read`, `file-write`):
+
+- An absolute path. A symlink is followed and its target must be allowed: an edit of `sites-enabled/x` writes
+  `sites-available/x`.
+- Never, whatever `files.conf` says: `/etc/shadow`, `/etc/gshadow` (and their `-` copies), `/etc/security/opasswd`,
+  `/etc/sudoers`, `/etc/sudoers.d`, `/etc/ssh/ssh_host_*_key`, `/etc/ssl/private`, `/etc/bee-linux`,
+  `/var/lib/bee-linux`, `/opt/bee-linux`, `/var/log/bee-linux`, `/var/backups/bee-linux`, `/proc`, `/sys`, `/dev`.
+- Every folder on the way belongs to root and nobody else may write it; otherwise another user could swap the file for
+  a link while the helper works. So files in home folders or in folders of other users are not editable.
+- Regular files only, text only (UTF-8, no NUL byte), at most 512 KB.
+- A write replaces the file at once (a temporary file in the same folder, then renamed), keeps owner, group and mode
+  (a new file: root, 0644), and only if the content is still the one the portal read.
+
+Before each write the old content goes to `/var/backups/bee-linux/files/<path>/<time>` (only for root, the last 10 per
+file; to go back, copy one over the file). `/var/log/bee-linux/files.log` gets one line per write: time, path, size,
+sha256 of the new and of the old content, never the content. The journal of bee-linux says who wrote it.
+
+**Allow only what is needed.** Whoever may edit files in the portal acts as root for them, and a broad folder makes
+that root on the whole server: a unit in `/etc/systemd/system`, a job in `/etc/cron.d`, a line in `/etc/passwd`, a
+module of PAM. Name single files or narrow folders (`/etc/nginx/sites-available`, `/etc/mosquitto/conf.d`), not
+`/etc`.
 
 ## Deviations in the portal
 

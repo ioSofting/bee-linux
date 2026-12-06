@@ -29,6 +29,8 @@ export interface Answers {
     pm2User?: string;
     update?: boolean;
     services?: boolean;
+    /** Files and folders the portal may edit (/etc/bee-linux/files.conf); []: none */
+    files?: string[];
 }
 
 /** Options as install.sh takes them; the token goes by the environment (not visible in ps) */
@@ -56,7 +58,24 @@ export function installArgs(a: Answers): string[] {
     if (a.pm2User !== undefined) {
         args.push('--pm2-user', a.pm2User);
     }
+    if (a.files !== undefined) {
+        args.push(...(a.files.length ? ['--files', a.files.join(',')] : ['--no-files']));
+    }
     return args;
+}
+
+/** "/etc/hosts, /etc/nginx" -> the absolute paths; throws on another one */
+export function filePaths(text: string): string[] {
+    const paths = text
+        .split(',')
+        .map(p => p.trim())
+        .filter(Boolean);
+    for (const p of paths) {
+        if (!p.startsWith('/') || /[\x00-\x1f\x7f]/.test(p)) {
+            throw new Error(`Kein absoluter Pfad: ${p}`);
+        }
+    }
+    return paths;
 }
 
 /** Options of the command line; unknown ones are an error */
@@ -96,6 +115,10 @@ export function parseOptions(argv: string[]): { answers: Answers; yes: boolean; 
             answers.comment = value();
         } else if (arg === '--pm2-user') {
             answers.pm2User = value();
+        } else if (arg === '--files') {
+            answers.files = filePaths(value());
+        } else if (arg === '--no-files') {
+            answers.files = [];
         } else if (m && bools[m[2]]) {
             (answers as Record<string, unknown>)[bools[m[2]]] = !m[1];
         } else {
@@ -328,6 +351,16 @@ async function ask(given: Answers): Promise<Answers | null> {
         a.apt ??= await p.yesNo('Pakete aus dem Portal aktualisieren (apt)?', true);
         a.reboot ??= await p.yesNo('Neustart des Servers aus dem Portal?', true);
         a.services ??= await p.yesNo('Fehlgeschlagene Dienste aus dem Portal neu starten?', true);
+        if (a.files === undefined) {
+            console.log('Dateien im Portal bearbeiten (als root): nur freigeben, was nötig ist. Wer einen Ordner wie /etc bearbeiten darf, kann praktisch alles (Dienste, cron).');
+        }
+        while (a.files === undefined) {
+            try {
+                a.files = filePaths(await p.ask('Dateien und Ordner dafür (absolute Pfade, mit Komma getrennt; leer: keine)'));
+            } catch (e) {
+                console.log((e as Error).message);
+            }
+        }
         if (has('docker')) {
             a.docker ??= await p.yesNo('Container von Docker melden?', true);
         }
@@ -340,7 +373,7 @@ async function ask(given: Answers): Promise<Answers | null> {
             }
         }
         a.update ??= await p.yesNo('bee-linux aus dem Portal aktualisieren (von npm)?', true);
-        console.log(`\nServer ${a.url}${a.comment ? `, Kommentar „${a.comment}“` : ''}`);
+        console.log(`\nServer ${a.url}${a.comment ? `, Kommentar „${a.comment}“` : ''}${a.files?.length ? `, bearbeitbar: ${a.files.join(', ')}` : ''}`);
         return (await p.yesNo('Jetzt installieren?', true)) ? a : null;
     } finally {
         p.close();
@@ -368,7 +401,8 @@ const HELP = `bee-linux: der Agent von Beekeeper für Linux-Server
   sudo npx bee-linux@latest uninstall [--purge]
 
 Optionen für install (ohne Fragen mit --yes): --url URL, --token T, --comment TEXT, --pm2-user NAME,
-  --console, --ai, --logs, --apt, --reboot, --services, --docker, --update (jeweils auch --no-...)
+  --files PFAD[,PFAD...] (--no-files), --console, --ai, --logs, --apt, --reboot, --services, --docker, --update
+  (jeweils auch --no-...)
 `;
 
 export async function main(argv: string[], pkg: string, version: string): Promise<number> {
